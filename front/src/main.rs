@@ -238,6 +238,8 @@ struct CliConfig {
     tokenizer: Option<String>,
     max_slots: u32,
     model_name: Option<String>,
+    api_key_file: Option<String>,
+    api_key: Option<String>,
     glp: Option<String>,
     glp_alpha: Option<f32>,
     glp_dual_model: bool,
@@ -294,6 +296,8 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
     let mut seen_glp_dual_model = false;
     let mut cfg = CliConfig {
         lib_path: default_lib_path().to_string(),
+        api_key_file: None,
+        api_key: None,
         bind_addr: "127.0.0.1:18899".to_string(),
         rank: 0,
         world_size: 4,
@@ -427,6 +431,15 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
                 }
                 if cfg.model_name.replace(v).is_some() {
                     return Err("duplicate --model-name flag".to_string());
+                }
+            }
+            "--api-key-file" => {
+                let v = take_val()?;
+                if v.is_empty() || v.starts_with("--") || v.chars().any(|c| c.is_control()) {
+                    return Err("--api-key-file requires a readable key file path".to_string());
+                }
+                if cfg.api_key_file.replace(v).is_some() {
+                    return Err("duplicate --api-key-file flag".to_string());
                 }
             }
             "--glp" => {
@@ -7782,10 +7795,80 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
     let _ = write_sse_frame(tcp, &tail);
 }
 
+// API key gate (ours): when --api-key-file is set, every /v1/* request needs
+// `Authorization: Bearer <key>`; /health and /health_generate stay open so the
+// cluster launcher's readiness checks keep working. Comparison is constant time.
+static API_KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn install_api_key(cli: &CliConfig) -> Result<(), String> {
+    let key = match &cli.api_key_file {
+        None => None,
+        Some(f) => {
+            let raw = std::fs::read_to_string(f)
+                .map_err(|e| format!("--api-key-file {}: {}", f, e))?;
+            let k = raw.trim().to_string();
+            if k.is_empty() {
+                return Err(format!("--api-key-file {}: the key is empty", f));
+            }
+            Some(k)
+        }
+    };
+    API_KEY.set(key).map_err(|_| "API key already installed".to_string())
+}
+
+fn api_key() -> Option<&'static str> {
+    API_KEY.get().and_then(|o| o.as_deref())
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn bearer_token(req: &str) -> Option<&str> {
+    for line in req.lines().take_while(|line| !line.is_empty()) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("authorization") {
+                let v = value.trim();
+                return v
+                    .strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+                    .map(|t| t.trim());
+            }
+        }
+    }
+    None
+}
+
+fn authorize_request(api_key: Option<&str>, path: &str, req: &str) -> Result<(), String> {
+    let Some(key) = api_key else { return Ok(()) };
+    if !path.starts_with("/v1/") {
+        return Ok(());
+    }
+    match bearer_token(req) {
+        Some(t) if ct_eq(t.as_bytes(), key.as_bytes()) => Ok(()),
+        _ => {
+            let body = if path.starts_with("/v1/messages") {
+                r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key or Authorization bearer key"}}"#.to_string()
+            } else {
+                r#"{"error":{"message":"Invalid API key","type":"authentication_error","param":null,"code":"invalid_api_key"}}"#.to_string()
+            };
+            Err(http_json_error("401 Unauthorized", &body))
+        }
+    }
+}
+
 fn serve_owned_http_request(
     driver: &EngineDriver,
     tokenizer: &tokenizer1214::BpeTokenizer1214,
     allow_remote_bind: bool,
+    api_key: Option<&str>,
     req: String,
     writer: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
@@ -7796,7 +7879,13 @@ fn serve_owned_http_request(
     };
     let route = {
         let (method, path) = match request_target(&req, allow_remote_bind) {
-            Ok(target) => target,
+            Ok(target) => {
+                if let Err(resp) = authorize_request(api_key, target.1, &req) {
+                    let _ = writer.write_all(resp.as_bytes());
+                    return;
+                }
+                target
+            }
             Err(response) => {
                 let _ = writer.write_all(response.as_bytes());
                 let _ = writer.flush();
@@ -8751,6 +8840,10 @@ fn main() {
         info.cache_namespace_id
     );
 
+    if let Err(err) = install_api_key(&cli) {
+        eprintln!("ds41-serve: {err}");
+        std::process::exit(2);
+    }
     if let Err(err) = check_bind_addr_allowed(&cli.bind_addr, cli.allow_remote_bind) {
         eprintln!("ds41-serve: {err}");
         std::process::exit(2);
@@ -8826,7 +8919,8 @@ fn main() {
                 Ok(req) => {
                     let disconnected = || peer_closed(&s);
                     let mut writer = &s;
-                    serve_owned_http_request(&drv, &tok, allow_remote_bind, req, &mut writer, &disconnected);
+                    let key = api_key();
+                    serve_owned_http_request(&drv, &tok, allow_remote_bind, key, req, &mut writer, &disconnected);
                 }
                 Err(HttpReadError::BadRequest(msg)) => {
                     let body = format!(r#"{{"error":"{}"}}"#, json_escape(msg));
@@ -14724,6 +14818,33 @@ sys.stdout.buffer.write(out.tobytes())
         assert!(encode_anth(&nested_tool_img).contains("<｜Assistant｜><think>keep_thought</think>"));
     }
 
+    #[test]
+    fn authorize_request_cases() {
+        let openai_get = "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let post_no_auth = http_post("/v1/chat/completions", r#"{"model":"m"}"#);
+        let post_bearer = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sekret\r\nContent-Length: 13\r\n\r\n{{\"model\":\"m\"}}"
+        );
+        let post_bearer_lower = post_bearer.replace("Bearer", "bearer");
+        let post_wrong = post_bearer.replace("sekret", "wrong");
+        let post_messages = post_wrong.replace("/v1/chat/completions", "/v1/messages");
+        // no key configured: everything passes, /v1 included
+        assert!(authorize_request(None, "/v1/chat/completions", &post_no_auth).is_ok());
+        // health routes stay open even with a key configured
+        assert!(authorize_request(Some("sekret"), "/health", "GET /health HTTP/1.1\r\n\r\n").is_ok());
+        assert!(authorize_request(Some("sekret"), "/health_generate", "GET /health_generate HTTP/1.1\r\n\r\n").is_ok());
+        // key configured: /v1/* needs the right bearer
+        assert!(authorize_request(Some("sekret"), "/v1/chat/completions", &post_bearer).is_ok());
+        assert!(authorize_request(Some("sekret"), "/v1/chat/completions", &post_bearer_lower).is_ok());
+        assert!(authorize_request(Some("sekret"), "/v1/models", &openai_get).is_err());
+        let err = authorize_request(Some("sekret"), "/v1/chat/completions", &post_no_auth).unwrap_err();
+        assert!(err.contains("401") && err.contains("invalid_api_key"), "{err}");
+        let err = authorize_request(Some("sekret"), "/v1/chat/completions", &post_wrong).unwrap_err();
+        assert!(err.contains("401"), "{err}");
+        let err = authorize_request(Some("sekret"), "/v1/messages", &post_messages).unwrap_err();
+        assert!(err.contains("authentication_error") && err.contains("\"type\""), "{err}");
+    }
+
     fn http_post(path: &str, body: &str) -> String {
         format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -15260,7 +15381,7 @@ sys.stdout.buffer.write(out.tobytes())
             r#"{"prompt":"Hello","max_tokens":32,"ignore_eos":true,"temperature":0,"stream":true}"#,
         );
         let mut failing_writer = FailAfterBytes { limit: 140, written: 0 };
-        serve_owned_http_request(&drv, &tok, false, req, &mut failing_writer, &|| false);
+        serve_owned_http_request(&drv, &tok, false, None, req, &mut failing_writer, &|| false);
         // After broken pipe cancellation, the single slot must drain back to 0 active slots
         let mut drained = false;
         for _ in 0..50 {
